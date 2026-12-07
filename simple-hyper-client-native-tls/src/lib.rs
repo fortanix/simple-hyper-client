@@ -158,7 +158,7 @@ mod tests {
     use simple_hyper_client::StatusCode;
     use simple_hyper_client::{to_bytes, Client};
     use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
         sync::oneshot,
         task::JoinHandle,
@@ -170,6 +170,7 @@ mod tests {
 
     use super::*;
 
+    const REQUEST_BODY: &str = "plain text";
     const RESPONSE_OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\nHello, world!\r\n";
 
     fn get_tls_connector() -> TlsConnector {
@@ -213,12 +214,22 @@ mod tests {
                         let acceptor = acceptor.clone();
                         tokio::spawn(async move {
                             match acceptor.accept(stream).await {
-                                Ok(mut tls_stream) => {
+                                Ok(tls_stream) => {
                                     println!("TLS connection established with {}", peer_addr);
-                                    let mut input = Vec::with_capacity(1024);
-                                    let _n = tls_stream.read(&mut input).await.expect("failed to read");
-                                    println!("Received: {}", String::from_utf8_lossy(&input));
-                                    tls_stream.write_all(resp.as_bytes()).await.expect("failed to write");
+                                    let mut stream = BufReader::new(tls_stream);
+                                    let mut line = Vec::new();
+                                    loop {
+                                        let read = stream.read_until(b'\n', &mut line).await.expect("failed to read request headers");
+                                        assert_ne!(read, 0, "connection closed before the end of request headers");
+                                        if line == b"\r\n" {
+                                            break;
+                                        }
+                                        line.clear();
+                                    }
+                                    let mut body = [0; REQUEST_BODY.len()];
+                                    stream.read_exact(&mut body).await.expect("failed to read request body");
+                                    assert_eq!(body, REQUEST_BODY.as_bytes());
+                                    stream.write_all(resp.as_bytes()).await.expect("failed to write");
                                 }
                                 Err(err) => eprintln!("TLS handshake failed: {}", err),
                             }
@@ -267,7 +278,7 @@ mod tests {
         let response = client
             .post(uri)
             .unwrap()
-            .body(r#"plain text"#)
+            .body(REQUEST_BODY)
             .send()
             .await
             .unwrap();
